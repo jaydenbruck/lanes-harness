@@ -20,6 +20,18 @@ selects a hosted parent explicitly; `--parent-lane none` disables push. Outside 
 wait loop below. `other` parents need a turn-complete hook. Parent hosts installed before this feature
 need an upgrade. `lane events` remains the durable record, including when message delivery fails.
 
+A lane launched from a Claude Code session that is not itself a lane (the session a person chats with, for example)
+has no parent inbox. The engine records that session (`CLAUDE_CODE_SESSION_ID`, `meta.launcherSession`). Once the lane
+has waited 2 minutes on a question, a permission or trust dialog, a prompt or its own end of turn, or has stalled or
+exited by itself, the host runs `lane-wake.py`. That script sends the launching session one cross-session message,
+which an idle session receives as a new turn. The message carries the lane name, what it waits on, its words and the
+command that answers it. `--wake-after-seconds N` changes the wait, `--launcher-session none` turns it off,
+`--launcher-session <id>` points it at another session, and `LANES_WAKE_CMD` (with `{event}` for the event file)
+replaces the delivery. A lane you kill sends nothing. Every wake is logged in `<lane>/wake.jsonl`.
+
+Claude Code's "Trust this folder?" dialog opens on "No, exit". With `--permissions bypass` (the default), the host
+selects "Yes, I trust this folder" and confirms before the lane's first hook, so a new folder never blocks a lane.
+
 `--permissions default` uses the provider's configured permission behavior. The existing default is
 `--permissions bypass`. A child's permission notification is a request for your decision. LANES never
 grants permission by itself. `lane stats` gives counts from the retained history without transcript text.

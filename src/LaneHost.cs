@@ -578,6 +578,13 @@ namespace LanesHarness
         volatile bool hookSeen = false;      // whether this lane speaks hooks at all (then patterns take a back seat)
         volatile bool idleAtPrompt = false;  // a hook said the turn ended and nothing has been submitted since
         readonly AutoResetEvent wake = new AutoResetEvent(false);   // hooks and exits wake the watcher early
+        // Launcher wake. A lane launched from a session that is not itself a lane (a Claude Code session the user
+        // chats with) has no parent inbox, so its needs-input rows only reach the head's events.jsonl, which an
+        // idle session never reads. The host runs wakeCmd ({event} = a JSON file) once the lane has waited
+        // wakeAfterSec, so the launching session gets a message even while idle.
+        string launcherSession = "", wakeCmd = ""; int wakeAfterSec = 120; bool autoTrust = false;
+        long waitStart = 0; bool wakeSent = false; string lastWokenKey = ""; int wakeSeq = 0; long startTicks = 0;
+        volatile bool killRequested = false; bool trustAnswered = false;
 
         public static int Run(string[] a)
         {
@@ -603,6 +610,7 @@ namespace LanesHarness
                     case "--stall-min": h.stallMin = int.Parse(v); h.stallSec = h.stallMin * 60; i++; break;
                     case "--stall-sec": h.stallSec = int.Parse(v); i++; break;
                     case "--quiet-sec": h.quietSec = int.Parse(v); i++; break;
+                    case "--wake-after-sec": h.wakeAfterSec = int.Parse(v); i++; break;
                     case "--meta-json": h.metaJson = v; i++; break;
                     case "--restart-of": h.restartOf = v; i++; break;
                     case "--restart-count": h.restartCount = int.Parse(v); i++; break;
@@ -656,6 +664,9 @@ namespace LanesHarness
                 inboxPath = Json.GetStr(meta, "inbox");
                 parentInbox = Json.GetStr(meta, "parentInbox");
                 parentLane = Json.GetStr(meta, "parentLane");
+                launcherSession = Json.GetStr(meta, "launcherSession") ?? "";
+                wakeCmd = Json.GetStr(meta, "wakeCmd") ?? "";
+                autoTrust = Json.Get(meta, "autoTrust") is bool && (bool)Json.Get(meta, "autoTrust");
                 if (!string.IsNullOrEmpty(inboxPath) && File.Exists(inboxPath + ".cursor"))
                     long.TryParse(File.ReadAllText(inboxPath + ".cursor"), out inboxRead);
             }
@@ -688,7 +699,7 @@ namespace LanesHarness
             }
             // Header line in the log so generations are visible in the transcript itself.
             LogMarker("LANE " + name + " START pid=" + pty.Pi.dwProcessId + " model=" + model + " cwd=" + cwd + " cmd=" + cmdline);
-            state = "running"; why = "launched"; lastStateChange = Stopwatch.GetTimestamp();
+            state = "running"; why = "launched"; lastStateChange = Stopwatch.GetTimestamp(); startTicks = lastStateChange;
             WriteState();
 
             outThread = new Thread(OutputLoop) { IsBackground = true, Name = "out" }; outThread.Start();
@@ -712,8 +723,9 @@ namespace LanesHarness
             // finished: the lane's own last message. died: what was on the screen when it went (the error is there).
             string screen = string.Join(" | ", Vt.TailLines(tailText, 4).ToArray());
             string lbl = (fin == "finished" && lastAssistant.Length > 0) ? lastAssistant : screen;
-            SetState(fin, exitCode == 0 ? (errorish ? "exit-0-with-error" : "exit-0") : "exit-" + exitCode, Vt.Truncate(lbl, 400), true);
+            SetState(fin, exitCode == 0 ? (errorish ? "exit-0-with-error" : "exit-0") : "exit-" + exitCode, Vt.Truncate(fin == "finished" && lastAssistant.Length > 0 ? lbl : CleanScreen(lbl), 400), true);
             LogMarker("LANE " + name + " EXIT code=" + exitCode + " state=" + fin);
+            try { MaybeWakeLauncher(true); } catch (Exception ex) { try { File.AppendAllText(Path.Combine(laneDir, "notification-error.log"), "wake: " + ex.Message + "\n"); } catch { } }
             // tell subscribers
             var ex2 = Encoding.UTF8.GetBytes(exitCode.ToString());
             lock (subs) foreach (var s in subs) s.Enqueue(Frame.Exit, ex2, 0, ex2.Length);
@@ -885,6 +897,9 @@ namespace LanesHarness
         void SetState(string st, string w, string lbl, bool emit)
         {
             bool changed = st != state || w != why;
+            bool wasActive = state == "running" || state == "starting";
+            if (st == "running" || st == "starting") { waitStart = 0; wakeSent = false; }
+            else if (wasActive || waitStart == 0) waitStart = Stopwatch.GetTimestamp();
             state = st; why = w; label = lbl ?? "";
             lastStateChange = Stopwatch.GetTimestamp();
             WriteState();
@@ -929,6 +944,129 @@ namespace LanesHarness
                 try { AppendEvent(parentInbox, row); }
                 catch (Exception ex) { File.AppendAllText(Path.Combine(laneDir, "notification-error.log"), ex.Message + "\n"); }
             }
+        }
+
+        // Screen text as a label: box-drawing rules and runs of blanks carry nothing a head can act on.
+        // (Before this, a Claude trust dialog was reported as 400 characters of "─".)
+        static string CleanScreen(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = Regex.Replace(s, @"[\u2500-\u259F]+", " ");
+            var keep = new List<string>();
+            foreach (string part in s.Split(new[] { '\n', '|' }))
+            {
+                string t = Regex.Replace(part, @"[ \t\r]+", " ").Trim();
+                if (t.Length > 0) keep.Add(t);
+            }
+            return string.Join(" | ", keep.ToArray());
+        }
+
+        // Claude Code asks "Trust this folder?" the first time it runs in a folder, before any hook fires. A lane was
+        // launched into its folder on purpose by its head, so the dialog only ever blocks it (seen blocking a lane for 40 minutes).
+        // Answered once, only before the lane's first hook and only in its first ten minutes, so text that merely
+        // mentions the dialog later in a transcript can never trigger it.
+        // The dialog opens on "No, exit" (Claude Code 2.1.353): a bare Enter quits the lane. So move the
+        // selection until the newest frame shows it on "Yes, I trust this folder", and only then confirm.
+        int trustSteps = 0; long lastTrustKey = 0;
+        void AutoTrust()
+        {
+            if (!autoTrust || trustAnswered || kind != "claude" || hookSeen || exited) return;
+            if (SecondsSince(startTicks) > 600 || SecondsSince(lastOutputTicks) < 0.8) return;
+            string flat = Regex.Replace(TailText(), @"\s+", "").ToLowerInvariant();
+            int dialog = Math.Max(flat.LastIndexOf("trustthisfolder?", StringComparison.Ordinal), flat.LastIndexOf("doyoutrustthefilesinthisfolder?", StringComparison.Ordinal));
+            if (dialog < 0) return;
+            string frame = flat.Substring(dialog);
+            int onYes = frame.LastIndexOf("\u276fyes", StringComparison.Ordinal), onNo = frame.LastIndexOf("\u276fno", StringComparison.Ordinal);
+            // Ink moves only the marker when the selection changes (ESC[row;colH then the marker), so read rows from the raw bytes.
+            string raw; lock (tailLock) raw = Encoding.UTF8.GetString(tail, 0, tailLen);
+            int yesRow, selRow; TrustRows(raw, out yesRow, out selRow);
+            if (yesRow >= 0 && selRow >= 0) { bool sel = yesRow == selRow; onYes = sel ? 1 : -1; onNo = sel ? 0 : 1; }
+            if (onYes >= 0 && onYes > onNo)
+            {
+                trustAnswered = true;
+                LogMarker("LANE " + name + " AUTO-TRUST answered the folder trust dialog for " + cwd);
+                AppendEvent(Path.Combine(laneDir, "wake.jsonl"), Json.Obj("ts", DateTime.UtcNow.ToString("o"), "event", "auto-trust", "cwd", cwd));
+                WriteInput(new byte[] { 13 }, 0, 1);
+                return;
+            }
+            if (onNo < 0 || trustSteps >= 8) return;   // the selection is not where we can see it: leave it to the head
+            if (lastTrustKey != 0 && SecondsSince(lastTrustKey) < 3) return;   // let the redraw arrive before judging again
+            trustSteps++; lastTrustKey = Stopwatch.GetTimestamp();
+            AppendEvent(Path.Combine(laneDir, "wake.jsonl"), Json.Obj("ts", DateTime.UtcNow.ToString("o"), "event", "auto-trust-down", "step", trustSteps));
+            var down = Encoding.ASCII.GetBytes("\x1b[B");
+            lock (inputLock) { try { pty.Input.Write(down, 0, down.Length); pty.Input.Flush(); } catch { } }
+        }
+
+        // Follows the cursor row through the raw output (CUP, CUU, CUD, newlines): the row "Yes, I trust" was last drawn on,
+        // and the row the selection marker was last drawn on. conhost renders the same dialog either way, depending on history.
+        static void TrustRows(string raw, out int yesRow, out int selRow)
+        {
+            yesRow = -1; selRow = -1; int row = 1;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\x1b' && i + 1 < raw.Length)
+                {
+                    char n = raw[i + 1];
+                    if (n == '[')
+                    {
+                        int j = i + 2; while (j < raw.Length && !(raw[j] >= '@' && raw[j] <= '~')) j++;
+                        if (j >= raw.Length) break;
+                        string ps = raw.Substring(i + 2, j - i - 2); char f = raw[j];
+                        int first = 0; string p0 = ps.Split(';')[0]; int.TryParse(p0, out first);
+                        if (f == 'H' || f == 'f') row = first > 0 ? first : 1;
+                        else if (f == 'A') row -= Math.Max(1, first);
+                        else if (f == 'B' || f == 'E') row += Math.Max(1, first);
+                        else if (f == 'F') row -= Math.Max(1, first);
+                        i = j; continue;
+                    }
+                    if (n == ']') { int j = i + 2; while (j < raw.Length && raw[j] != '\x07' && !(raw[j] == '\x1b' && j + 1 < raw.Length && raw[j + 1] == '\\')) j++; i = j < raw.Length && raw[j] == '\x1b' ? j + 1 : j; continue; }
+                    i++; continue;
+                }
+                if (c == '\n') { row++; continue; }
+                if (c == '\u276f') { selRow = row; continue; }
+                if (c == 'Y' && string.CompareOrdinal(raw, i, "Yes,", 0, 4) == 0) yesRow = row;
+            }
+        }
+
+        void MaybeWakeLauncher(bool final)
+        {
+            if (string.IsNullOrEmpty(wakeCmd) || string.IsNullOrEmpty(launcherSession) || !string.IsNullOrEmpty(parentInbox)) return;
+            string st = state;
+            double waited = waitStart == 0 ? 0 : SecondsSince(waitStart);
+            if (final) { if (killRequested) return; }
+            else
+            {
+                if (wakeSent || !(st == "needs-input" || st == "stalled")) return;
+                if (st == "needs-input" && waited < wakeAfterSec) return;   // stalled already means minutes of silence
+                // A keystroke that submits nothing (a terminal focus report, a cursor key) starts a new episode on the
+                // same screen; the launcher already knows that one.
+                string key = st + "|" + why + "|" + label;
+                if (key == lastWokenKey) { wakeSent = true; return; }
+                lastWokenKey = key;
+            }
+            wakeSent = true;
+            string dir = Path.Combine(laneDir, "wake"); Directory.CreateDirectory(dir);
+            string ev = Path.Combine(dir, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + (++wakeSeq) + "-" + st + ".json");
+            string tailLines = CleanScreen(string.Join("\n", Vt.TailLines(TailText(), 14).ToArray()));
+            File.WriteAllText(ev, Json.Obj("ts", DateTime.UtcNow.ToString("o"), "lane", name, "head", head, "kind", kind, "model", model,
+                "state", st, "why", why, "label", (why == "idle" && lastAssistant.Length > 0) ? Vt.Truncate(lastAssistant, 400) : label, "waitedSec", (int)waited, "launcherSession", launcherSession, "cwd", cwd,
+                "laneDir", laneDir, "exit", exited ? (object)exitCode : null, "screen", tailLines), new UTF8Encoding(false));
+            string cmd = wakeCmd.Replace("{event}", ev);
+            string exe, args; SplitCommand(cmd, out exe, out args);
+            // ShellExecute: the helper inherits no handle of this host (a held PTY pipe would delay the lane's EOF).
+            var psi = new ProcessStartInfo(exe, args) { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = laneDir };
+            string err = null;
+            try { using (Process.Start(psi)) { } } catch (Exception ex) { err = ex.Message; }
+            AppendEvent(Path.Combine(laneDir, "wake.jsonl"), Json.Obj("ts", DateTime.UtcNow.ToString("o"), "event", err == null ? "wake-started" : "wake-start-failed",
+                "state", st, "why", why, "waitedSec", (int)waited, "file", ev, "error", err));
+        }
+
+        static void SplitCommand(string cmd, out string exe, out string args)
+        {
+            cmd = cmd.Trim();
+            if (cmd.StartsWith("\"")) { int q = cmd.IndexOf('"', 1); if (q < 0) q = cmd.Length; exe = cmd.Substring(1, Math.Max(0, q - 1)); args = q + 1 < cmd.Length ? cmd.Substring(q + 1).Trim() : ""; }
+            else { int sp = cmd.IndexOf(' '); exe = sp < 0 ? cmd : cmd.Substring(0, sp); args = sp < 0 ? "" : cmd.Substring(sp + 1).Trim(); }
         }
 
         // The target file is unique to the parent's launch. A reused name never receives an old child's message.
@@ -1019,7 +1157,7 @@ namespace LanesHarness
                                 { cursorBusy = lines[li].IndexOf("ctrl+c to stop", StringComparison.OrdinalIgnoreCase) >= 0; break; }
                         }
                         if (promptRx.IsMatch(joined) && !runningRx.IsMatch(last) && !cursorBusy)
-                            SetState("needs-input", "prompt", Vt.Truncate(kind == "cursor" ? CursorReplyFromTail(t) : joined, 400), true);
+                            SetState("needs-input", "prompt", Vt.Truncate(kind == "cursor" ? CursorReplyFromTail(t) : CleanScreen(joined), 400), true);
                     }
                     else if (quiet >= quietSec && hookSeen && SecondsSince(lastStateChange) > quietSec)
                     {   // hook-speaking CLI but the hook did not fire (permission dialog, trust prompt, AskUserQuestion
@@ -1031,10 +1169,12 @@ namespace LanesHarness
                     if (state == "running" && quiet >= stallSec && !stalledReported)
                     {
                         stalledReported = true;
-                        SetState("stalled", "no-output-" + (stallSec % 60 == 0 ? (stallSec / 60) + "m" : stallSec + "s"), Vt.Truncate(string.Join(" | ", Vt.TailLines(TailText(), 2).ToArray()), 200), true);
+                        SetState("stalled", "no-output-" + (stallSec % 60 == 0 ? (stallSec / 60) + "m" : stallSec + "s"), Vt.Truncate(CleanScreen(string.Join(" | ", Vt.TailLines(TailText(), 4).ToArray())), 200), true);
                     }
                 }
                 if (state != "stalled") stalledReported = false;
+                try { AutoTrust(); } catch (Exception ex) { File.AppendAllText(Path.Combine(laneDir, "notification-error.log"), "trust: " + ex.Message + "\n"); }
+                try { MaybeWakeLauncher(false); } catch (Exception ex) { File.AppendAllText(Path.Combine(laneDir, "notification-error.log"), "wake: " + ex.Message + "\n"); }
                 try { PollInbox(); } catch (Exception ex) { File.AppendAllText(Path.Combine(laneDir, "notification-error.log"), ex.Message + "\n"); }
                 if (tick % 3 == 0) WriteState();    // every ~3 s: lastOutputAt and bytes stay fresh for `lane list`
             }
@@ -1067,8 +1207,8 @@ namespace LanesHarness
             var lines = Vt.TailLines(TailText(), 10);
             // prefer the lines around a question mark
             int qi = -1; for (int i = lines.Count - 1; i >= 0; i--) if (lines[i].Contains("?")) { qi = i; break; }
-            if (qi >= 0) { int from = Math.Max(0, qi - 2); return string.Join(" | ", lines.GetRange(from, lines.Count - from).ToArray()); }
-            return string.Join(" | ", lines.ToArray());
+            if (qi >= 0) { int from = Math.Max(0, qi - 2); return CleanScreen(string.Join(" | ", lines.GetRange(from, lines.Count - from).ToArray())); }
+            return CleanScreen(string.Join(" | ", lines.ToArray()));
         }
 
         void PollHooks()
@@ -1247,6 +1387,7 @@ namespace LanesHarness
                         case Frame.Kill:
                             {
                                 string mode = Encoding.UTF8.GetString(payload);
+                                killRequested = true;   // the head ended it on purpose: no exit wake
                                 if (mode == "hard") { pty.KillTree(); }
                                 else { new Thread(() => SoftKill()) { IsBackground = true }.Start(); }
                                 break;
