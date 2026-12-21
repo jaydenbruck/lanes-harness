@@ -449,7 +449,12 @@ function Start-Lane {
         [string]$ResumeSession = '',    # claude: --resume <id>; codex: resume <id>
         [string]$RestartOf = '', [int]$RestartCount = 0,
         [switch]$KeepLog,               # append to the existing console.log (restart) instead of rotating it
-        [switch]$Force                  # replace a dead head seat
+        [switch]$Force,                 # replace a dead head seat
+        # The Claude Code session that launched this lane (Claude Code sets CLAUDE_CODE_SESSION_ID for its tools). A lane
+        # with no parent lane wakes that session once it has waited -WakeAfterSeconds; 'none' turns it off.
+        [string]$LauncherSession = $env:CLAUDE_CODE_SESSION_ID,
+        [int]$WakeAfterSeconds = 120,
+        [string]$WakeCommand = $env:LANES_WAKE_CMD   # {event} = the event file; default: lane-wake.py next to this module
     )
     Test-LaneName $Name
     if (-not (Test-Path -LiteralPath $script:Exe)) { throw "LaneHost.exe not built: run $script:ModuleDir\build.ps1" }
@@ -468,6 +473,14 @@ function Start-Lane {
             else { Write-Warning "parent '$ParentLane' uses an older host; notifications remain in lane events" }
         }
     } else { $ParentLane = ''; $ParentInbox = '' }
+    # A parent lane gets typed notifications already; only a lane without one wakes its launcher session.
+    if ($ParentLane -or $LauncherSession -eq 'none' -or $LauncherSession -notmatch '^[0-9a-fA-F-]{8,64}$') { $LauncherSession = '' }
+    if ($LauncherSession -and -not $WakeCommand) {
+        $wpy = @(Get-Command python.exe, python3, python -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1)
+        $wscript = Join-Path $script:ModuleDir 'lane-wake.py'
+        if ($wpy.Count -and (Test-Path -LiteralPath $wscript)) { $WakeCommand = '"' + $wpy[0].Source + '" "' + $wscript + '" --event "{event}"' }
+    }
+    if (-not $WakeCommand) { $LauncherSession = '' }
     if ($IsHead) {
         # The human launches head agents; the head lane is owned by 'user' and registered.
         $null = Register-LaneHead -Name $Name -Lane $Name -Force:$Force
@@ -579,7 +592,9 @@ function Start-Lane {
     $inbox = $Inbox
     New-Item -ItemType Directory -Force (Split-Path -Parent $inbox) | Out-Null
     $meta = [ordered]@{ isHead = [bool]$IsHead; visible = $null; launchedBy = Get-CurrentHead; launcherPid = $PID
-        parentLane = $ParentLane; parentInbox = $ParentInbox; inbox = $inbox; permissions = $Permissions }
+        parentLane = $ParentLane; parentInbox = $ParentInbox; inbox = $inbox; permissions = $Permissions
+        launcherSession = $LauncherSession; wakeCmd = $(if ($LauncherSession) { $WakeCommand } else { '' })
+        autoTrust = ($Kind -eq 'claude' -and $Permissions -eq 'bypass') }   # answer Claude Code's "Trust this folder?" for the lane
     $showTab = if ($Visible) { $true } elseif ($Hidden) { $false } else { (@(Get-Lane | Where-Object { $_.alive }).Count -lt 10) }
     $meta.visible = $showTab
 
@@ -589,7 +604,7 @@ function Start-Lane {
         restartOf = $RestartOf; restartCount = $RestartCount; launchedBy = (Get-CurrentHead); launcherPid = $PID
         strictPrivacy = [bool](Test-LanesStrictPrivacy)
         parentLane = $ParentLane; parentInbox = $ParentInbox; permissions = $Permissions; extraArgs = $ExtraArgs
-        inbox = $Inbox
+        inbox = $Inbox; launcherSession = $LauncherSession; wakeAfterSeconds = $WakeAfterSeconds
         launchedAt = (Get-Date).ToUniversalTime().ToString('o'); exe = $script:Exe
     }
     Write-JsonFile (Join-Path $laneDir 'launch.json') $launch
@@ -597,7 +612,7 @@ function Start-Lane {
 
     # Spawn the host. Hidden console, no redirection: the host neutralises its std handles before spawning the lane.
     $hostArgs = @('run', '--name', $Name, '--dir', $laneDir, '--cwd', $Cwd, '--cols', $Cols, '--rows', $Rows, '--head', $Head, '--kind', $Kind,
-        '--model', $Model, '--brief', $Brief, '--session', $sessionId, '--stall-min', $StallMinutes) + $(if ($StallSeconds -gt 0) { @('--stall-sec', $StallSeconds) } else { @() }) + @(
+        '--model', $Model, '--brief', $Brief, '--session', $sessionId, '--stall-min', $StallMinutes, '--wake-after-sec', $WakeAfterSeconds) + $(if ($StallSeconds -gt 0) { @('--stall-sec', $StallSeconds) } else { @() }) + @(
         '--meta-json', ($meta | ConvertTo-Json -Compress), '--restart-of', $RestartOf, '--restart-count', $RestartCount,
         '--events', (Join-Path $script:HeadsRoot $Head 'events.jsonl'), '--cmdline', $cmdline)
     # Spawn through ShellExecuteEx (Start-Process without redirection): bInheritHandles is FALSE there, so the host
@@ -959,6 +974,9 @@ function Restart-Lane {
     $args.ParentLane = if ($launch['parentLane']) { $launch['parentLane'] } else { 'none' }
     if ($launch['parentInbox']) { $args.ParentInbox = $launch['parentInbox'] }
     if ($launch['permissions']) { $args.Permissions = $launch['permissions'] }
+    # Whoever restarts it from a Claude session is woken from now on; a scripted restart keeps the launcher.
+    if (-not $env:CLAUDE_CODE_SESSION_ID -and $launch['launcherSession']) { $args.LauncherSession = $launch['launcherSession'] }
+    if ($launch['wakeAfterSeconds']) { $args.WakeAfterSeconds = [int]$launch['wakeAfterSeconds'] }
     if (-not $Fresh -and $launch['inbox']) { $args.Inbox = $launch['inbox'] }
     if ($launch['extraArgs'] -and $launch.kind -ne 'other') { $args.ExtraArgs = @($launch['extraArgs']) }
     if ($launch.kind -eq 'other') { $args.Command = $launch.cmd; $args.Prompt = '' }

@@ -123,6 +123,7 @@ lane — Lanes Harness: run Claude Code, Codex, Grok and Cursor agents as headle
   lane launch --name N --kind claude|codex|grok|cursor|other [--model M] [--effort LEVEL] [--cwd DIR] [--brief PATH] [--prompt TEXT] [--command CMD]
               Codex effort defaults to high; launch reads the actual status bar back.
               [--visible|--hidden] [--is-head] [--head OWNER] [--stall-minutes 10] [--cols 160 --rows 45]
+              [--wake-after-seconds 120] [--launcher-session ID|none]   wake the launching Claude session when the lane waits
   lane list [--all] [--head H] [--json]          lane status N
   lane stats                                 (aggregate retained history)
   lane read N [--tail 40] [--from A --to B] [--raw] [--messages 3] [--events]

@@ -115,6 +115,7 @@ so events that arrived before its first `lane wait` remain visible.
 lane launch --name N --kind claude|codex|grok|cursor|other [--model M] [--effort LEVEL] [--cwd DIR]
             [--brief PATH] [--prompt TEXT] [--command CMD] [--visible|--hidden] [--is-head]
             [--stall-minutes 10] [--cols 160 --rows 45]
+            [--wake-after-seconds 120] [--launcher-session ID|none]   wake the launching Claude session when the lane waits
 lane list [--all] [--head H] [--json]          lane status N
 lane read N [--tail 40] [--from A --to B] [--raw] [--messages 3] [--events]
 lane send N TEXT...  |  --key enter|esc|up|down|tab|ctrl-c|y|n  |  --raw "2"  |  --file PATH
